@@ -18,6 +18,7 @@ let currentFilter = 0;
 let handsData = null;
 let portalActive = false;
 let portalFingers = 0;
+let demoMode = false;
 
 // Element
 const $ = id => document.getElementById(id);
@@ -31,16 +32,45 @@ async function init() {
     canvas = c;
     ctx = canvas.getContext('2d');
     
-    // Setup MediaPipe
-    const vision = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm');
-    handLandmarker = await HandLandmarker.createFromOptions(vision, {
-      baseOptions: {
-        modelAssetPath: 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hand_landmarker.task',
-        delegate: 'GPU'
-      },
-      runningMode: 'VIDEO',
-      numHands: 2
-    });
+    // Update loading text
+    const loadingText = $('loading-t');
+    loadingText.textContent = 'Memuat MediaPipe...';
+    
+    // Setup MediaPipe dengan timeout
+    const vision = await Promise.race([
+      FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm'),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout loading MediaPipe')), 30000))
+    ]);
+    
+    loadingText.textContent = 'Memuat model tangan...';
+    
+    // Try GPU first, fallback to CPU
+    try {
+      handLandmarker = await Promise.race([
+        HandLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hand_landmarker.task',
+            delegate: 'GPU'
+          },
+          runningMode: 'VIDEO',
+          numHands: 2
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout loading hand model')), 30000))
+      ]);
+    } catch (gpuError) {
+      console.warn('GPU failed, trying CPU:', gpuError);
+      loadingText.textContent = 'Memuat model tangan (CPU)...';
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hand_landmarker.task',
+          delegate: 'CPU'
+        },
+        runningMode: 'VIDEO',
+        numHands: 2
+      });
+    }
+    
+    loadingText.textContent = 'Mengakses kamera...';
     
     // Setup kamera
     await setupCamera();
@@ -53,7 +83,17 @@ async function init() {
     
   } catch (error) {
     console.error('Error init:', error);
-    statusEl.textContent = 'Error: ' + error.message;
+    loadingText.textContent = 'Error: ' + error.message;
+    loadingText.style.color = '#ff0000';
+    
+    // Add retry button
+    const retryBtn = document.createElement('button');
+    retryBtn.textContent = 'Coba Lagi';
+    retryBtn.style.marginTop = '20px';
+    retryBtn.style.padding = '10px 20px';
+    retryBtn.style.fontSize = '16px';
+    retryBtn.onclick = () => location.reload();
+    $('loading').appendChild(retryBtn);
   }
 }
 
@@ -79,19 +119,80 @@ async function setupCamera() {
 }
 
 async function startCamera() {
+  if (demoMode) {
+    // Create demo video
+    video = document.createElement('video');
+    video.autoplay = true;
+    video.loop = true;
+    video.muted = true;
+    video.crossOrigin = 'anonymous';
+    
+    // Use a simple video or create canvas-based demo
+    const demoCanvas = document.createElement('canvas');
+    demoCanvas.width = 640;
+    demoCanvas.height = 480;
+    const demoCtx = demoCanvas.getContext('2d');
+    
+    // Animated demo
+    function drawDemo() {
+      demoCtx.fillStyle = '#1a1a2e';
+      demoCtx.fillRect(0, 0, 640, 480);
+      
+      // Draw animated circles
+      const time = Date.now() / 1000;
+      for (let i = 0; i < 5; i++) {
+        demoCtx.beginPath();
+        demoCtx.arc(
+          320 + Math.sin(time + i) * 100,
+          240 + Math.cos(time + i * 0.5) * 100,
+          30 + Math.sin(time * 2 + i) * 10,
+          0, Math.PI * 2
+        );
+        demoCtx.fillStyle = `hsl(${(time * 50 + i * 72) % 360}, 70%, 50%)`;
+        demoCtx.fill();
+      }
+      
+      demoCtx.fillStyle = '#fff';
+      demoCtx.font = '20px Arial';
+      demoCtx.textAlign = 'center';
+      demoCtx.fillText('DEMO MODE - Gunakan kamera untuk fitur lengkap', 320, 240);
+      
+      if (demoMode) {
+        requestAnimationFrame(drawDemo);
+      }
+    }
+    
+    drawDemo();
+    
+    // Capture stream from canvas
+    const stream = demoCanvas.captureStream(30);
+    video.srcObject = stream;
+    await video.play();
+    
+    canvas.width = 640;
+    canvas.height = 480;
+    return;
+  }
+  
   if (video) {
     video.srcObject.getTracks().forEach(track => track.stop());
   }
   
-  video = document.createElement('video');
-  video.srcObject = await navigator.mediaDevices.getUserMedia({
-    video: { deviceId: cameraId ? { exact: cameraId } : undefined }
-  });
-  
-  await video.play();
-  
-  canvas.width = video.videoWidth;
-  canvas.height = video.videoHeight;
+  try {
+    video = document.createElement('video');
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { deviceId: cameraId ? { exact: cameraId } : undefined }
+    });
+    
+    await video.play();
+    
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+  } catch (error) {
+    console.error('Camera error:', error);
+    statusEl.textContent = 'Kamera tidak tersedia. Gunakan mode DEMO.';
+    throw error;
+  }
 }
 
 // Loop utama
@@ -314,6 +415,14 @@ modes.forEach(mode => {
   }
 });
 
+// Demo button
+$('btn-demo').addEventListener('click', async () => {
+  demoMode = !demoMode;
+  $('btn-demo').classList.toggle('active', demoMode);
+  showToast(demoMode ? 'Mode Demo Aktif' : 'Mode Demo Nonaktif');
+  await startCamera();
+});
+
 // Foto
 $('btn-foto').addEventListener('click', () => {
   const link = document.createElement('a');
@@ -327,6 +436,9 @@ $('btn-foto').addEventListener('click', () => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'f' || e.key === 'F') {
     $('btn-foto').click();
+  }
+  if (e.key === 'd' || e.key === 'D') {
+    $('btn-demo').click();
   }
   if (e.key === 'p' || e.key === 'P') {
     const currentIndex = modes.indexOf(currentMode);
